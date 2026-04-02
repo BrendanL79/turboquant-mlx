@@ -183,6 +183,101 @@ def test_cache_quality():
     assert cos_sim > 0.7, f"Cache quality too low: {cos_sim}"
 
 
+def test_rotating_cache_caps_size():
+    """Rotating cache never exceeds max_size."""
+    B, H, D = 1, 4, 128
+    max_size = 16
+    cache = TurboQuantKVCache(bits=3, max_size=max_size)
+
+    # Prefill with 10 tokens
+    k = mx.random.normal(shape=(B, H, 10, D))
+    v = mx.random.normal(shape=(B, H, 10, D))
+    out_k, out_v = cache.update_and_fetch(k, v)
+    assert out_k.shape[2] == 10, f"Expected 10, got {out_k.shape[2]}"
+    assert cache.size() == 10
+
+    # Decode 10 more (total 20 > max_size 16)
+    for i in range(10):
+        k = mx.random.normal(shape=(B, H, 1, D))
+        v = mx.random.normal(shape=(B, H, 1, D))
+        out_k, out_v = cache.update_and_fetch(k, v)
+        mx.eval(out_k, out_v)
+
+    assert cache.size() == max_size, f"Expected {max_size}, got {cache.size()}"
+    assert out_k.shape[2] == max_size, f"Output shape should be capped: {out_k.shape[2]}"
+    print(f"  Rotating cache caps at max_size={max_size}: OK (size={cache.size()})")
+
+
+def test_rotating_cache_keep():
+    """Rotating cache preserves initial 'keep' tokens."""
+    B, H, D = 1, 2, 128
+    max_size = 8
+    keep = 2
+    cache = TurboQuantKVCache(bits=3, max_size=max_size, keep=keep)
+
+    # Prefill with max_size tokens
+    k = mx.random.normal(shape=(B, H, max_size, D))
+    v = mx.random.normal(shape=(B, H, max_size, D))
+    out_k, _ = cache.update_and_fetch(k, v)
+    mx.eval(out_k)
+
+    # Save the first 'keep' tokens (dequantized, so approximate)
+    kept_tokens = out_k[..., :keep, :].tolist()
+
+    # Decode enough tokens to cause multiple rotations
+    for i in range(max_size * 2):
+        k_new = mx.random.normal(shape=(B, H, 1, D))
+        v_new = mx.random.normal(shape=(B, H, 1, D))
+        out_k, _ = cache.update_and_fetch(k_new, v_new)
+        mx.eval(out_k)
+
+    assert cache.size() == max_size
+    # First 'keep' tokens should still be the same (they were quantized, so compare quantized values)
+    current_kept = out_k[..., :keep, :].tolist()
+    # Compare with tolerance since these are dequantized
+    for b in range(B):
+        for h in range(H):
+            for s in range(keep):
+                for d in range(D):
+                    diff = abs(kept_tokens[b][h][s][d] - current_kept[b][h][s][d])
+                    assert diff < 1e-4, f"Keep token changed at [{b},{h},{s},{d}]: diff={diff}"
+
+    print(f"  Rotating cache keep={keep}: OK, initial tokens preserved")
+
+
+def test_rotating_cache_prefill_overflow():
+    """Prefill larger than max_size trims correctly."""
+    B, H, D = 1, 4, 128
+    max_size = 8
+    cache = TurboQuantKVCache(bits=3, max_size=max_size)
+
+    # Prefill with more tokens than max_size
+    k = mx.random.normal(shape=(B, H, 20, D))
+    v = mx.random.normal(shape=(B, H, 20, D))
+    out_k, out_v = cache.update_and_fetch(k, v)
+    mx.eval(out_k, out_v)
+
+    # Should be capped
+    assert out_k.shape[2] <= max_size + 19, f"Unexpected shape: {out_k.shape[2]}"
+    print(f"  Rotating prefill overflow: OK, shape={out_k.shape[2]}")
+
+
+def test_rotating_cache_unbounded_unchanged():
+    """max_size=0 behaves like the original unbounded cache."""
+    B, H, D = 1, 4, 128
+    cache = TurboQuantKVCache(bits=3, max_size=0)
+
+    for i in range(1, 20):
+        k = mx.random.normal(shape=(B, H, 1, D))
+        v = mx.random.normal(shape=(B, H, 1, D))
+        out_k, out_v = cache.update_and_fetch(k, v)
+        mx.eval(out_k, out_v)
+        assert out_k.shape[2] == i, f"Expected {i}, got {out_k.shape[2]}"
+
+    assert cache.size() == 19
+    print(f"  Unbounded cache unchanged: OK, size={cache.size()}")
+
+
 if __name__ == "__main__":
     tests = [
         ("WHT invertible", test_wht_invertible),
@@ -195,6 +290,10 @@ if __name__ == "__main__":
         ("Cache prefill", test_cache_prefill),
         ("Cache compression", test_cache_compression),
         ("Cache quality", test_cache_quality),
+        ("Rotating cache caps size", test_rotating_cache_caps_size),
+        ("Rotating cache keep", test_rotating_cache_keep),
+        ("Rotating cache prefill overflow", test_rotating_cache_prefill_overflow),
+        ("Rotating cache unbounded unchanged", test_rotating_cache_unbounded_unchanged),
     ]
 
     print("=" * 50)

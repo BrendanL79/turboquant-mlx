@@ -48,14 +48,25 @@ class TurboQuantKVCache:
 
     Uses fused Metal kernels for quantize and dequantize operations.
     Maintains an incremental decode buffer for O(1) per-step dequantization.
+
+    Args:
+        bits: Quantization bit width (1-4).
+        seed: RNG seed for Hadamard rotation signs.
+        max_size: If set, enforces a maximum cache size via ring-buffer
+            rotation. Oldest tokens (after ``keep``) are overwritten.
+        keep: Number of initial tokens to preserve when rotating (e.g.
+            system prompt tokens). Only used when ``max_size`` is set.
     """
 
     step = 256
 
-    def __init__(self, bits: int = 3, seed: int = 42):
+    def __init__(self, bits: int = 3, seed: int = 42, max_size: int = 0, keep: int = 0):
         self.quant_bits = bits
         self.seed = seed
+        self.max_size = max_size
+        self.keep = keep
         self.offset = 0
+        self._idx = 0
 
         self.k_packed = None
         self.k_norms = None
@@ -114,25 +125,80 @@ class TurboQuantKVCache:
         out = packed_dequantize(flat_p, flat_n, q.centroids, q.signs, dim, self.quant_bits)
         return out.reshape(B, H, total, dim).astype(dtype)
 
-    def update_and_fetch(self, keys, values):
+    def _quantize_kv(self, keys, values):
+        """Quantize K/V tensors, return packed arrays and norms."""
         B, H, S, k_dim = keys.shape
         v_dim = values.shape[3]
-        self._dtype = keys.dtype
-        self._ensure_quantizer(k_dim, v_dim)
+        k_pk, k_nrm = fused_quantize(
+            keys.reshape(-1, k_dim), self._k_q.signs,
+            self._k_q.boundaries, k_dim, self.quant_bits,
+        )
+        v_pk, v_nrm = fused_quantize(
+            values.reshape(-1, v_dim), self._v_q.signs,
+            self._v_q.boundaries, v_dim, self.quant_bits,
+        )
+        return (
+            k_pk.reshape(B, H, S, self._k_pdim),
+            k_nrm.reshape(B, H, S),
+            v_pk.reshape(B, H, S, self._v_pdim),
+            v_nrm.reshape(B, H, S),
+        )
+
+    def _trim_packed(self, packed, norms, trim_size, append_p=None, append_n=None):
+        """Trim oldest entries (after keep) from packed storage, optionally append."""
+        to_cat_p, to_cat_n = [], []
+        if trim_size > 0:
+            to_cat_p = [packed[..., :self.keep, :], packed[..., trim_size + self.keep:, :]]
+            to_cat_n = [norms[..., :self.keep], norms[..., trim_size + self.keep:]]
+        else:
+            to_cat_p = [packed]
+            to_cat_n = [norms]
+        if append_p is not None:
+            to_cat_p.append(append_p)
+            to_cat_n.append(append_n)
+        return mx.concatenate(to_cat_p, axis=2), mx.concatenate(to_cat_n, axis=2)
+
+    def _temporal_order_packed(self, packed, norms):
+        """Reorder ring buffer into temporal order."""
+        if self._idx == packed.shape[2]:
+            return packed, norms
+        elif self._idx < self.offset:
+            p = mx.concatenate([
+                packed[..., :self.keep, :],
+                packed[..., self._idx:, :],
+                packed[..., self.keep:self._idx, :],
+            ], axis=2)
+            n = mx.concatenate([
+                norms[..., :self.keep],
+                norms[..., self._idx:],
+                norms[..., self.keep:self._idx],
+            ], axis=2)
+            return p, n
+        else:
+            return packed[..., :self._idx, :], norms[..., :self._idx]
+
+    def _invalidate_decode_buf(self):
+        """Invalidate the incremental decode buffer (must full-dequant next time)."""
+        self._k_deq_buf = None
+        self._v_deq_buf = None
+        self._deq_offset = 0
+        self._deq_alloc = 0
+
+    def _update_unbounded(self, keys, values):
+        """Original path: no max_size, grow indefinitely."""
+        B, H, S, k_dim = keys.shape
+        v_dim = values.shape[3]
         self._ensure_storage(B, H, S)
         prev = self.offset
 
-        # Fused Metal quantize
-        k_pk, k_nrm = fused_quantize(keys.reshape(-1, k_dim), self._k_q.signs, self._k_q.boundaries, k_dim, self.quant_bits)
-        k_pk = k_pk.reshape(B, H, S, self._k_pdim)
-        v_pk, v_nrm = fused_quantize(values.reshape(-1, v_dim), self._v_q.signs, self._v_q.boundaries, v_dim, self.quant_bits)
-        v_pk = v_pk.reshape(B, H, S, self._v_pdim)
+        k_pk, k_nrm, v_pk, v_nrm = self._quantize_kv(keys, values)
 
         self.k_packed[..., prev:prev+S, :] = k_pk
-        self.k_norms[..., prev:prev+S] = k_nrm.reshape(B, H, S)
+        self.k_norms[..., prev:prev+S] = k_nrm
         self.v_packed[..., prev:prev+S, :] = v_pk
-        self.v_norms[..., prev:prev+S] = v_nrm.reshape(B, H, S)
+        self.v_norms[..., prev:prev+S] = v_nrm
         self.offset += S
+        self._idx = self.offset
         total = self.offset
 
         # Incremental decode
@@ -145,8 +211,8 @@ class TurboQuantKVCache:
                     mx.zeros((B, H, na - self._deq_alloc, v_dim), dtype=values.dtype)], axis=2)
                 self._deq_alloc = na
 
-            nk = dequant_fp16(k_pk.reshape(-1, self._k_pdim), k_nrm, self._k_q.centroids, self._k_q.signs, k_dim, self.quant_bits).reshape(B, H, S, k_dim)
-            nv = dequant_fp16(v_pk.reshape(-1, self._v_pdim), v_nrm, self._v_q.centroids, self._v_q.signs, v_dim, self.quant_bits).reshape(B, H, S, v_dim)
+            nk = dequant_fp16(k_pk.reshape(-1, self._k_pdim), k_nrm.reshape(-1), self._k_q.centroids, self._k_q.signs, k_dim, self.quant_bits).reshape(B, H, S, k_dim)
+            nv = dequant_fp16(v_pk.reshape(-1, self._v_pdim), v_nrm.reshape(-1), self._v_q.centroids, self._v_q.signs, v_dim, self.quant_bits).reshape(B, H, S, v_dim)
             self._k_deq_buf[..., prev:total, :] = nk
             self._v_deq_buf[..., prev:total, :] = nv
             self._deq_offset = total
@@ -163,6 +229,154 @@ class TurboQuantKVCache:
         self._deq_offset = total
         self._deq_alloc = alloc
         return all_k, all_v
+
+    def _update_rotating_concat(self, keys, values):
+        """Prefill path with rotation: trim oldest, append new, full dequant."""
+        B, H, S, k_dim = keys.shape
+        v_dim = values.shape[3]
+        k_pk, k_nrm, v_pk, v_nrm = self._quantize_kv(keys, values)
+
+        if self.k_packed is None:
+            self.k_packed, self.k_norms = k_pk, k_nrm
+            self.v_packed, self.v_norms = v_pk, v_nrm
+        else:
+            self.k_packed, self.k_norms = self._temporal_order_packed(self.k_packed, self.k_norms)
+            self.v_packed, self.v_norms = self._temporal_order_packed(self.v_packed, self.v_norms)
+            self._idx = self.k_packed.shape[2]
+
+            trim_size = self._idx - self.max_size + 1
+            self.k_packed, self.k_norms = self._trim_packed(
+                self.k_packed, self.k_norms, trim_size, k_pk, k_nrm)
+            self.v_packed, self.v_norms = self._trim_packed(
+                self.v_packed, self.v_norms, trim_size, v_pk, v_nrm)
+
+        self.offset += S
+        self._idx = self.k_packed.shape[2]
+        total = self._idx
+
+        self._invalidate_decode_buf()
+
+        all_k = self._full_dequant(self.k_packed, self.k_norms, self._k_q, k_dim, B, H, total, keys.dtype)
+        all_v = self._full_dequant(self.v_packed, self.v_norms, self._v_q, v_dim, B, H, total, values.dtype)
+        alloc = ((total + self.step - 1) // self.step) * self.step
+        self._k_deq_buf = mx.zeros((B, H, alloc, k_dim), dtype=keys.dtype)
+        self._v_deq_buf = mx.zeros((B, H, alloc, v_dim), dtype=values.dtype)
+        self._k_deq_buf[..., :total, :] = all_k
+        self._v_deq_buf[..., :total, :] = all_v
+        self._deq_offset = total
+        self._deq_alloc = alloc
+        return all_k, all_v
+
+    def _update_rotating_in_place(self, keys, values):
+        """Decode path with rotation: ring-buffer write over packed storage."""
+        B, H, S, k_dim = keys.shape
+        v_dim = values.shape[3]
+        k_pk, k_nrm, v_pk, v_nrm = self._quantize_kv(keys, values)
+
+        prev = self.offset
+        if self.k_packed is None or (
+            prev >= self.k_packed.shape[2] and self.k_packed.shape[2] < self.max_size
+        ):
+            new_size = min(self.step, self.max_size - prev)
+            if self.k_packed is not None:
+                self.k_packed = mx.concatenate([
+                    self.k_packed, mx.zeros((B, H, new_size, self._k_pdim), dtype=mx.uint32)], axis=2)
+                self.k_norms = mx.concatenate([
+                    self.k_norms, mx.zeros((B, H, new_size), dtype=mx.float32)], axis=2)
+                self.v_packed = mx.concatenate([
+                    self.v_packed, mx.zeros((B, H, new_size, self._v_pdim), dtype=mx.uint32)], axis=2)
+                self.v_norms = mx.concatenate([
+                    self.v_norms, mx.zeros((B, H, new_size), dtype=mx.float32)], axis=2)
+            else:
+                self.k_packed = mx.zeros((B, H, new_size, self._k_pdim), dtype=mx.uint32)
+                self.k_norms = mx.zeros((B, H, new_size), dtype=mx.float32)
+                self.v_packed = mx.zeros((B, H, new_size, self._v_pdim), dtype=mx.uint32)
+                self.v_norms = mx.zeros((B, H, new_size), dtype=mx.float32)
+            self._idx = prev
+
+        # Trim if buffer overallocated
+        trim_size = self.k_packed.shape[2] - self.max_size
+        if trim_size > 0:
+            self.k_packed, self.k_norms = self._trim_packed(
+                self.k_packed, self.k_norms, trim_size)
+            self.v_packed, self.v_norms = self._trim_packed(
+                self.v_packed, self.v_norms, trim_size)
+            self._idx = self.max_size
+
+        # Rotate write pointer
+        if self._idx == self.max_size:
+            self._idx = self.keep
+            self._invalidate_decode_buf()
+
+        # Write new packed data at ring position
+        self.k_packed[..., self._idx:self._idx+S, :] = k_pk
+        self.k_norms[..., self._idx:self._idx+S] = k_nrm
+        self.v_packed[..., self._idx:self._idx+S, :] = v_pk
+        self.v_norms[..., self._idx:self._idx+S] = v_nrm
+        self.offset += S
+        self._idx += S
+
+        # Determine effective length for dequant
+        effective = min(self.offset, self.max_size)
+
+        # If buffer not full yet, only dequant up to offset
+        if self.offset < self.max_size:
+            total = self.offset
+        else:
+            total = self.max_size
+
+        # Incremental decode (only works if buffer hasn't wrapped since last dequant)
+        if self._k_deq_buf is not None and self._deq_offset == total - S:
+            if total > self._deq_alloc:
+                na = ((total + self.step - 1) // self.step) * self.step
+                self._k_deq_buf = mx.concatenate([self._k_deq_buf[..., :self._deq_offset, :],
+                    mx.zeros((B, H, na - self._deq_alloc, k_dim), dtype=keys.dtype)], axis=2)
+                self._v_deq_buf = mx.concatenate([self._v_deq_buf[..., :self._deq_offset, :],
+                    mx.zeros((B, H, na - self._deq_alloc, v_dim), dtype=values.dtype)], axis=2)
+                self._deq_alloc = na
+
+            nk = dequant_fp16(k_pk.reshape(-1, self._k_pdim), k_nrm.reshape(-1),
+                self._k_q.centroids, self._k_q.signs, k_dim, self.quant_bits).reshape(B, H, S, k_dim)
+            nv = dequant_fp16(v_pk.reshape(-1, self._v_pdim), v_nrm.reshape(-1),
+                self._v_q.centroids, self._v_q.signs, v_dim, self.quant_bits).reshape(B, H, S, v_dim)
+            write_pos = total - S
+            self._k_deq_buf[..., write_pos:total, :] = nk
+            self._v_deq_buf[..., write_pos:total, :] = nv
+            self._deq_offset = total
+            return self._k_deq_buf[..., :total, :], self._v_deq_buf[..., :total, :]
+
+        # Full dequant needed (after wrap or first time)
+        # Reorder packed storage into temporal order for dequant
+        k_p_ordered, k_n_ordered = self._temporal_order_packed(
+            self.k_packed[..., :self.k_packed.shape[2], :],
+            self.k_norms[..., :self.k_packed.shape[2]])
+        v_p_ordered, v_n_ordered = self._temporal_order_packed(
+            self.v_packed[..., :self.v_packed.shape[2], :],
+            self.v_norms[..., :self.v_packed.shape[2]])
+
+        all_k = self._full_dequant(k_p_ordered, k_n_ordered, self._k_q, k_dim, B, H, total, keys.dtype)
+        all_v = self._full_dequant(v_p_ordered, v_n_ordered, self._v_q, v_dim, B, H, total, values.dtype)
+        alloc = ((total + self.step - 1) // self.step) * self.step
+        self._k_deq_buf = mx.zeros((B, H, alloc, k_dim), dtype=keys.dtype)
+        self._v_deq_buf = mx.zeros((B, H, alloc, v_dim), dtype=values.dtype)
+        self._k_deq_buf[..., :total, :] = all_k
+        self._v_deq_buf[..., :total, :] = all_v
+        self._deq_offset = total
+        self._deq_alloc = alloc
+        return all_k, all_v
+
+    def update_and_fetch(self, keys, values):
+        B, H, S, k_dim = keys.shape
+        v_dim = values.shape[3]
+        self._dtype = keys.dtype
+        self._ensure_quantizer(k_dim, v_dim)
+
+        if not self.max_size:
+            return self._update_unbounded(keys, values)
+        elif S == 1:
+            return self._update_rotating_in_place(keys, values)
+        else:
+            return self._update_rotating_concat(keys, values)
 
     def empty(self):
         return self.k_packed is None
@@ -212,23 +426,25 @@ class TurboQuantKVCache:
             self._dtype = mx.float16
 
     def is_trimmable(self):
+        if self.max_size:
+            return self.offset < self.max_size
         return True
 
     def trim(self, n):
         n = min(self.offset, n)
         self.offset -= n
-        self._k_deq_buf = None
-        self._v_deq_buf = None
-        self._deq_offset = 0
-        self._deq_alloc = 0
+        self._idx -= n
+        self._invalidate_decode_buf()
         return n
 
     def size(self):
+        if self.max_size:
+            return min(self.offset, self.max_size)
         return self.offset
 
-    def make_mask(self, *args, **kwargs):
-        # create_attention_mask not available in standalone mode
-        return create_attention_mask(*args, offset=self.offset, **kwargs)
+    def make_mask(self, N, return_array=False, window_size=None):
+        from mlx_lm.models.cache import create_attention_mask
+        return create_attention_mask(N, offset=self.offset, return_array=return_array, window_size=window_size)
 
     @classmethod
     def from_state(cls, state, meta_state):
